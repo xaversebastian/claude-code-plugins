@@ -1,0 +1,8 @@
+{
+  "name": "model-routing",
+  "description": "Seven subagent definitions with a fixed model and effort each, a routing table, a hook that blocks calls overriding the model, a plan skill and a card schema for tasks handed to subagents.",
+  "author": { "name": "xaversebastian" },
+  "license": "MIT",
+  "repository": "https://github.com/xaversebastian/claude-code-plugins",
+  "keywords": ["subagents", "model-routing", "planning"]
+}

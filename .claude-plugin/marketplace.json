@@ -1,0 +1,22 @@
+{
+  "name": "agent-workbench",
+  "description": "Plugins for working with Claude Code agents: model routing for subagents, guardrails for shared checkouts, secrets and pushes, and a few working-method skills.",
+  "owner": { "name": "xaversebastian" },
+  "plugins": [
+    {
+      "name": "model-routing",
+      "source": "./plugins/model-routing",
+      "description": "Seven subagent definitions with a fixed model and effort each, a routing table, a hook that blocks calls overriding the model, a plan skill and a card schema for tasks handed to subagents."
+    },
+    {
+      "name": "guardrails",
+      "source": "./plugins/guardrails",
+      "description": "Write lock for checkouts another session is working in, cleanup of merged worktrees, secret scan before every push, and commands that read secrets from the macOS keychain."
+    },
+    {
+      "name": "arbeitsweise",
+      "source": "./plugins/arbeitsweise",
+      "description": "Three skills (German): briefing a new session (auftrag), sourced research with a second source (recherche), handing a task over to a new session (cut)."
+    }
+  ]
+}

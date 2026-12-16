@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+# Generated from the maintainer's source by scripts/sync.sh; do not edit here, change the source and run --holen.
+"""Tests fuer worktrees_aufraeumen.py. Aufruf: /usr/bin/python3 -m unittest scripts/kontext/worktrees_aufraeumen_test.py
+Wegwerf-Wurzel mit einem Repo und lokalem origin (bare); Worktrees unter .claude/worktrees."""
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+KX = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, KX)
+import worktrees_aufraeumen as wa  # noqa: E402
+
+
+def g(cwd, *a):
+    subprocess.run(["git", "-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True,
+                   capture_output=True)
+
+
+class T(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.d = os.path.realpath(self.d)
+        bare = os.path.join(self.d, "o.git")
+        self.repo = os.path.join(self.d, "wurzel", "r")
+        os.makedirs(self.repo)
+        subprocess.run(["git", "init", "-q", "--bare", bare], check=True)
+        subprocess.run(["git", "init", "-q", "-b", "main", self.repo], check=True)
+        g(self.repo, "commit", "-q", "--allow-empty", "-m", "a")
+        g(self.repo, "remote", "add", "origin", bare)
+        g(self.repo, "push", "-q", "origin", "main")
+        self.wurzel = os.path.join(self.d, "wurzel")
+
+    def wt(self, name):
+        p = os.path.join(self.repo, ".claude", "worktrees", name)
+        g(self.repo, "worktree", "add", "-q", "-b", "claude/" + name, p, "main")
+        self.altern(p, name)
+        return p
+
+    def altern(self, p, name):
+        old = time.time() - 10 * 3600
+        for k in (p, os.path.join(self.repo, ".git", "worktrees", name, "HEAD"),
+                  os.path.join(self.repo, ".git", "worktrees", name, "index")):
+            if os.path.exists(k):
+                os.utime(k, (old, old))
+
+    def run_(self, trocken=False, alter=4.0):
+        return wa.lauf(self.wurzel, trocken, alter)
+
+    def test_gemergt_sauber_wird_entfernt(self):
+        p = self.wt("a")
+        e = self.run_()
+        self.assertEqual(e["entfernt"], [p])
+        self.assertFalse(os.path.exists(p))
+        rc = subprocess.run(["git", "-C", self.repo, "rev-parse", "--verify", "claude/a"], capture_output=True)
+        self.assertNotEqual(rc.returncode, 0)
+
+    def test_trocken_loescht_nichts(self):
+        p = self.wt("a")
+        e = self.run_(trocken=True)
+        self.assertEqual(e["entfernt"], [p])
+        self.assertTrue(os.path.exists(p))
+
+    def test_offene_aenderung_bleibt(self):
+        p = self.wt("a")
+        open(os.path.join(p, "x"), "w").write("1")
+        self.altern(p, "a")
+        self.assertIn(p, self.run_()["bleibt"])
+        self.assertTrue(os.path.exists(p))
+
+    def test_ungepushter_commit_bleibt(self):
+        p = self.wt("a")
+        g(p, "commit", "-q", "--allow-empty", "-m", "neu")
+        self.altern(p, "a")
+        self.assertEqual(self.run_()["bleibt"][p], "HEAD nicht auf origin")
+
+    def test_gepushter_zweig_wird_entfernt(self):
+        p = self.wt("a")
+        g(p, "commit", "-q", "--allow-empty", "-m", "neu")
+        g(p, "push", "-q", "origin", "claude/a")
+        self.altern(p, "a")
+        self.assertEqual(self.run_()["entfernt"], [p])
+
+    def test_zu_jung_bleibt(self):
+        p = self.wt("a")
+        os.utime(os.path.join(self.repo, ".git", "worktrees", "a", "HEAD"))
+        os.utime(p)
+        self.assertEqual(self.run_()["bleibt"][p], "zu jung")
+
+    def test_prozess_im_worktree_belegt(self):
+        p = self.wt("a")
+        self.altern(p, "a")
+        pr = subprocess.Popen(["sleep", "30"], cwd=p)
+        try:
+            time.sleep(0.5)
+            self.assertEqual(self.run_()["bleibt"][p], "von einem Prozess belegt")
+        finally:
+            pr.kill()
+
+    def mit_ignoriert(self, name):
+        """Worktree mit versioniertem .gitignore (node_modules, .next), ignoriertem node_modules und offener Aenderung."""
+        p = self.wt(name)
+        open(os.path.join(p, ".gitignore"), "w").write("node_modules\n.next\n")
+        os.makedirs(os.path.join(p, "node_modules", "x"))
+        open(os.path.join(p, "node_modules", "x", "f"), "w").write("1")
+        os.makedirs(os.path.join(p, "web", "node_modules"))
+        open(os.path.join(p, "web", "node_modules", "f"), "w").write("1")
+        os.makedirs(os.path.join(p, ".next"))
+        open(os.path.join(p, ".next", "f"), "w").write("1")
+        g(p, "add", ".gitignore")
+        g(p, "commit", "-q", "-m", "ignore")
+        g(p, "push", "-q", "origin", "claude/" + name)
+        open(os.path.join(p, "geaendert.txt"), "w").write("offen")
+        self.altern(p, name)
+        return p
+
+    def test_offene_aenderung_verliert_nur_ignorierte_ordner(self):
+        p = self.mit_ignoriert("a")
+        e = self.run_()
+        self.assertEqual(e["bleibt"][p], "offene Aenderungen oder git status fehlgeschlagen")
+        self.assertFalse(os.path.exists(os.path.join(p, "node_modules")))
+        self.assertFalse(os.path.exists(os.path.join(p, "web", "node_modules")))
+        self.assertFalse(os.path.exists(os.path.join(p, ".next")))
+        self.assertEqual(open(os.path.join(p, "geaendert.txt")).read(), "offen")
+        self.assertTrue(os.path.exists(os.path.join(p, ".gitignore")))
+        self.assertEqual(len(e["ignoriert_entfernt"]), 3)
+
+    def test_loeschen_macht_den_worktree_nicht_jung(self):
+        # Löschen des obersten node_modules setzte den Zeitstempel des Worktrees neu, er galt danach als zu jung
+        p = self.mit_ignoriert("a")
+        vorher = os.stat(p).st_mtime
+        self.run_()
+        self.assertFalse(os.path.exists(os.path.join(p, "node_modules")))
+        self.assertAlmostEqual(os.stat(p).st_mtime, vorher, delta=1)
+        self.assertEqual(self.run_()["bleibt"][p], "offene Aenderungen oder git status fehlgeschlagen")
+
+    def test_trocken_loescht_auch_ignorierte_nicht(self):
+        p = self.mit_ignoriert("a")
+        e = self.run_(trocken=True)
+        self.assertEqual(len(e["ignoriert_entfernt"]), 3)
+        self.assertTrue(os.path.exists(os.path.join(p, "node_modules", "x", "f")))
+
+    def test_versionierter_ordner_gleichen_namens_bleibt(self):
+        p = self.mit_ignoriert("a")
+        os.makedirs(os.path.join(p, "docs", "node_modules"))
+        open(os.path.join(p, "docs", "node_modules", "v"), "w").write("1")
+        g(p, "add", "-f", "docs/node_modules/v")
+        g(p, "commit", "-q", "-m", "versioniert")
+        g(p, "push", "-q", "origin", "claude/a")
+        self.altern(p, "a")
+        self.run_()
+        self.assertTrue(os.path.exists(os.path.join(p, "docs", "node_modules", "v")))
+        self.assertFalse(os.path.exists(os.path.join(p, "node_modules")))
+
+    def test_ordner_mit_aktivem_prozess_bleiben(self):
+        p = self.mit_ignoriert("a")
+        pr = subprocess.Popen(["sleep", "30"], cwd=p)
+        try:
+            time.sleep(0.5)
+            e = self.run_()
+            self.assertEqual(e["bleibt"][p], "von einem Prozess belegt")
+            self.assertTrue(os.path.exists(os.path.join(p, "node_modules", "x", "f")))
+            self.assertEqual(e["ignoriert_entfernt"], [])
+        finally:
+            pr.kill()
+
+    def test_gesperrter_worktree_bleibt_unberuehrt(self):
+        p = self.mit_ignoriert("a")
+        g(self.repo, "worktree", "lock", p)
+        e = self.run_()
+        self.assertEqual(e["bleibt"][p], "gesperrt")
+        self.assertTrue(os.path.exists(os.path.join(p, "node_modules", "x", "f")))
+
+    def test_zu_junger_worktree_behaelt_ordner(self):
+        p = self.mit_ignoriert("a")
+        os.utime(p)
+        self.assertEqual(self.run_()["bleibt"][p], "zu jung")
+        self.assertTrue(os.path.exists(os.path.join(p, "node_modules", "x", "f")))
+
+    def test_symlink_wird_nicht_gefolgt(self):
+        p = self.mit_ignoriert("a")
+        ziel = os.path.join(self.d, "ziel")
+        os.makedirs(ziel)
+        open(os.path.join(ziel, "wichtig"), "w").write("1")
+        os.makedirs(os.path.join(p, "lib"))
+        os.symlink(ziel, os.path.join(p, "lib", "node_modules"))
+        self.altern(p, "a")
+        self.run_()
+        self.assertTrue(os.path.exists(os.path.join(ziel, "wichtig")))
+        self.assertTrue(os.path.islink(os.path.join(p, "lib", "node_modules")))
+
+    def test_sauberer_worktree_mit_node_modules_wird_entfernt(self):
+        p = self.wt("a")
+        open(os.path.join(p, ".gitignore"), "w").write("node_modules\n")
+        g(p, "add", ".gitignore")
+        g(p, "commit", "-q", "-m", "ignore")
+        g(p, "push", "-q", "origin", "claude/a")
+        os.makedirs(os.path.join(p, "node_modules"))
+        open(os.path.join(p, "node_modules", "f"), "w").write("1")
+        self.altern(p, "a")
+        self.assertEqual(self.run_()["entfernt"], [p])
+        self.assertFalse(os.path.exists(p))
+
+    def test_fremder_worktree_wird_nie_entfernt_und_verliert_nur_ordner(self):
+        p = os.path.join(self.d, "woanders")
+        g(self.repo, "worktree", "add", "-q", "-b", "x", p, "main")
+        open(os.path.join(p, ".gitignore"), "w").write("node_modules\n")
+        os.makedirs(os.path.join(p, "node_modules"))
+        open(os.path.join(p, "node_modules", "f"), "w").write("1")
+        open(os.path.join(p, "eigen.txt"), "w").write("1")
+        old = time.time() - 10 * 3600
+        os.utime(p, (old, old))
+        for n in ("HEAD", "index"):
+            q = os.path.join(self.repo, ".git", "worktrees", "woanders", n)
+            if os.path.exists(q):
+                os.utime(q, (old, old))
+        e = self.run_()
+        self.assertEqual(e["entfernt"], [])
+        self.assertTrue(os.path.exists(p))
+        self.assertTrue(os.path.exists(os.path.join(p, "eigen.txt")))
+        self.assertFalse(os.path.exists(os.path.join(p, "node_modules")))
+
+    def test_fremder_junger_worktree_bleibt_ganz(self):
+        p = os.path.join(self.d, "woanders")
+        g(self.repo, "worktree", "add", "-q", "-b", "x", p, "main")
+        open(os.path.join(p, ".gitignore"), "w").write("node_modules\n")
+        os.makedirs(os.path.join(p, "node_modules"))
+        self.assertEqual(self.run_()["bleibt"][p], "zu jung")
+        self.assertTrue(os.path.exists(os.path.join(p, "node_modules")))
+
+    def zweig(self, name, **kw):
+        """Lokaler Zweig ohne Worktree; mit neu=True mit einem Commit, den origin/main nicht kennt."""
+        g(self.repo, "branch", name, "main")
+        if kw.get("neu"):
+            p = os.path.join(self.d, "tmp-" + name.replace("/", "-"))
+            g(self.repo, "worktree", "add", "-q", p, name)
+            g(p, "commit", "-q", "--allow-empty", "-m", "nur lokal")
+            g(self.repo, "worktree", "remove", "--force", p)
+
+    def zweige(self):
+        out = subprocess.run(["git", "-C", self.repo, "branch", "--format=%(refname:short)"], capture_output=True, text=True).stdout
+        return set(out.split())
+
+    def test_gemergte_zweige_ohne_worktree_gehen_weg(self):
+        for n in ("fertig", "sicherung/x", "verwaist/y", "pin/z"):
+            self.zweig(n)
+        self.zweig("offen", neu=True)
+        p = self.wt("a")  # Zweig mit Worktree, nicht alt genug fuer die Entfernung
+        os.utime(p)
+        e = self.run_()
+        self.assertEqual(e["zweige_entfernt"], ["r: fertig"])
+        self.assertEqual(self.zweige(), {"main", "offen", "sicherung/x", "verwaist/y", "pin/z", "claude/a"})
+
+    def test_zweig_gemergt_obwohl_haupt_head_hinterherhinkt(self):
+        self.zweig("fertig", neu=True)
+        g(self.repo, "push", "-q", "origin", "fertig:main")  # origin/main kennt den Commit, das lokale main nicht
+        self.assertEqual(self.run_()["zweige_entfernt"], ["r: fertig"])
+        self.assertNotIn("fertig", self.zweige())
+
+    def test_ohne_fetch_bleiben_zweige(self):
+        self.zweig("fertig")
+        g(self.repo, "remote", "set-url", "origin", os.path.join(self.wurzel, "gibt-es-nicht.git"))
+        self.assertEqual(self.run_()["zweige_entfernt"], [])
+        self.assertIn("fertig", self.zweige())
+
+    def test_trocken_loescht_keinen_zweig(self):
+        self.zweig("fertig")
+        self.assertEqual(self.run_(trocken=True)["zweige_entfernt"], ["r: fertig"])
+        self.assertIn("fertig", self.zweige())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,8 @@
+{
+  "name": "guardrails",
+  "description": "Write lock for checkouts another session is working in, cleanup of merged worktrees, secret scan before every push, and commands that read secrets from the macOS keychain.",
+  "author": { "name": "xaversebastian" },
+  "license": "MIT",
+  "repository": "https://github.com/xaversebastian/claude-code-plugins",
+  "keywords": ["worktrees", "secrets", "pre-push", "keychain", "hooks"]
+}

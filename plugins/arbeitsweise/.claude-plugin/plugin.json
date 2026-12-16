@@ -1,0 +1,8 @@
+{
+  "name": "arbeitsweise",
+  "description": "Three skills (German): briefing a new session (auftrag), sourced research with a second source (recherche), handing a task over to a new session (cut).",
+  "author": { "name": "xaversebastian" },
+  "license": "MIT",
+  "repository": "https://github.com/xaversebastian/claude-code-plugins",
+  "keywords": ["skills", "briefing", "research", "handoff"]
+}
