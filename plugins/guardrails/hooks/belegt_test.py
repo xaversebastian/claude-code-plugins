@@ -313,13 +313,35 @@ class Belegt(unittest.TestCase):
 
     def test_zeitgrenze_unbekannt(self):
         self.langsam = True
+        self.zusatz_env = {"BELEGT_FRIST_S": "1"}
         code, aus, _ = self.lauf(self.repo, "--ich", self.ICH)
         self.assertEqual(code, 0)
         self.assertEqual(self.erste(aus), "unbekannt")
         self.assertIn("Zeitgrenze", aus)
-        self.assertLess(self.dauer, 3.0)
-        self.assertNotIn("worktree add", aus)  # Befund 3: ohne gepruefte Basis kein ausfuehrbarer Befehl
-        self.assertIn("Basis unbekannt: erst `git -C %s fetch origin` und Basiszweig klären" % self.repo, aus)
+        self.assertLess(self.dauer, 4.0)
+
+    def test_zeitgrenze_sagt_sofort_weiter_mit_worktree(self):  # unbekannt hiess bei Sitzungen "warten"
+        self.langsam = True
+        self.zusatz_env = {"BELEGT_FRIST_S": "1"}
+        code, aus, _ = self.lauf(self.repo, "--ich", self.ICH, "--json")
+        d = json.loads(aus)
+        self.assertEqual(d["status"], "unbekannt")
+        self.assertTrue(d["tun"].startswith("Sofort: nicht warten"))
+        self.assertTrue(d["worktree"].startswith(self.repo + "/.claude/worktrees/"))
+        add = [b for b in d["befehle"] if "worktree add" in b]
+        self.assertEqual(len(add), 1)  # ausfuehrbar trotz Zeitgrenze; Basis liest die Shell erst beim Ausfuehren
+        self.assertIn("symbolic-ref --short HEAD", add[0])
+        self.assertIn('"origin/$B"', add[0])
+        code, text, _ = self.lauf(self.repo, "--ich", self.ICH)
+        self.assertEqual(text.split("\n")[1][:6], "Sofort")  # gleich unter der Statuszeile
+
+    def test_befehle_haben_eigene_frist(self):  # Status braucht fast die ganze Frist, Befehle bekommen trotzdem Zeit
+        self.fremde_datei(self.repo)
+        code, aus, _ = self.lauf(self.repo, "--ich", self.ICH, "--json")
+        d = json.loads(aus)
+        self.assertEqual(d["status"], "belegt")
+        self.assertTrue(d["tun"].startswith("Sofort: nicht warten"))
+        self.assertTrue(any("worktree add" in b for b in d["befehle"]))
 
     def test_ohne_origin_basis_unbekannt(self):  # Befund 3
         self.git("update-ref", "-d", "refs/remotes/origin/main", cwd=self.repo)

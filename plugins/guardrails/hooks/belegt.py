@@ -37,11 +37,16 @@ AKTIV_S = 30 * 60
 SCHWANZ_B = 256 * 1024
 IM_REPO = "\x1f"   # Endmarke einer Werkzeugeingabe, deren Aufruf im Checkout stand (nie in json.dumps-Text)
 PROJEKTE = os.path.join("~", ".claude", "projects")
-FRIST_S = 2.0
+FRIST_S = float(os.environ.get("BELEGT_FRIST_S") or 8.0)   # git status unter Last (240) braucht mehr als 2 s
+FRIST_BEFEHLE_S = FRIST_S   # eigene Frist fuer die Worktree-Befehle: der Rest der Statusfrist darf sie nicht aushungern
 FRIST_ABSCHLUSS_S = 10.0
 GH_RX = re.compile(r"github\.com[:/]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$")
 AUFRUF = "Aufruf: belegt.py <pfad> [--ich <session_id>] [--json] | belegt.py --abschluss <worktree> [--ich ...]\n"
 q = shlex.quote
+
+
+SOFORT = ("Sofort: nicht warten, nicht nachfragen. Zeitgrenze heißt nur „nicht geprüft“, nicht „belegt“: "
+          "eigenen Worktree anlegen (Befehle unten) und dort weiterarbeiten.")
 
 
 class Unbekannt(Exception):
@@ -293,14 +298,31 @@ def neuer_zweig(lauf, haupt, jetzt):
 
 def worktree_befehle(lauf, erg, ich, jetzt):
     haupt = erg["haupt"]
+    zeit = False
     try:
         basis, hinweis = basis_zweig(lauf, haupt)
         zweig, wt = neuer_zweig(lauf, haupt, jetzt) if basis else (None, None)
-    except Unbekannt as e:  # ohne gepruefte Basis kein ausfuehrbarer worktree add
+    except Unbekannt as e:  # ohne gepruefte Basis kein vorgeprueftes worktree add
+        zeit = True
         basis, zweig, wt, hinweis = None, None, None, "Hinweis: Basis nicht geprüft (%s)." % e
     erg.update({"basis": basis, "zweig": zweig, "worktree": wt})
     if hinweis:
         erg["hinweise"].append(hinweis)
+    if not basis and zeit:
+        # Zeitgrenze, nicht fehlende Basis: Befehle ohne Vorpruefung, der Zweig der Basis wird beim Ausfuehren gelesen
+        tag = time.strftime("%Y-%m-%d", time.localtime(jetzt))
+        name = "%s-%s" % (tag, binascii.hexlify(os.urandom(4)).decode())
+        zweig, wt = "claude/" + name, os.path.join(haupt, ".claude", "worktrees", name)
+        erg.update({"zweig": zweig, "worktree": wt})
+        erg["befehle"] = [
+            "git -C %s fetch -q origin" % q(haupt),
+            "B=$(git -C %s symbolic-ref --short HEAD) && git -C %s worktree add -b %s %s \"origin/$B\"  # Basis erst jetzt gelesen"
+            % (q(haupt), q(haupt), q(zweig), q(wt)),
+            "Claude: EnterWorktree mit path %s" % wt,
+            "Am Ende: python3 %s --abschluss %s%s" % (q(os.path.join(KX, "belegt.py")), q(wt),
+                                                              (" --ich " + q(ich)) if ich else ""),
+        ]
+        return
     if not basis:
         erg["befehle"] = [basis_unbekannt(haupt), "danach erneut: python3 %s %s%s" % (
             q(os.path.join(KX, "belegt.py")), q(erg["checkout"]), (" --ich " + q(ich)) if ich else "")]
@@ -324,7 +346,9 @@ def pruefe(pfad, ich="", env=None, jetzt=None, frist=FRIST_S):
         erg = {"pfad": pfad, "checkout": h, "haupt": h, "verknuepft": False, "status": "unbekannt",
                "gruende": [str(e)], "verwaist": None, "befehle": [basis_unbekannt(h)],
                "hinweise": []}
-        erg["gruende"].append("Empfehlung: eigener Worktree (Repo-Wurzel selbst bestimmen)")
+        erg["gruende"].append("Empfehlung: eigener Worktree")
+        erg["tun"] = SOFORT
+        worktree_befehle(Lauf(FRIST_BEFEHLE_S), erg, ich, jetzt)
         return erg
     if lg is None:
         return None
@@ -358,7 +382,8 @@ def pruefe(pfad, ich="", env=None, jetzt=None, frist=FRIST_S):
         erg["status"] = "unbekannt"
         erg["gruende"] += unbekannt + ["Empfehlung: eigener Worktree"]
     if erg["status"] != "frei":
-        worktree_befehle(Lauf(max(0.5, lauf.ende - time.time() + 0.5)), erg, ich, jetzt)
+        erg["tun"] = SOFORT
+        worktree_befehle(Lauf(FRIST_BEFEHLE_S), erg, ich, jetzt)
     return erg
 
 
@@ -491,7 +516,8 @@ def abschluss(wt, ich="", env=None, jetzt=None):
 
 
 def text(erg):
-    return "\n".join([erg["status"]] + erg["gruende"] + erg["befehle"] + erg["hinweise"])
+    return "\n".join([erg["status"]] + ([erg["tun"]] if erg.get("tun") else []) + erg["gruende"] + erg["befehle"]
+                     + erg["hinweise"])
 
 
 def main(argv):
