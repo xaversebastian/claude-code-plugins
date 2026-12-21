@@ -23,9 +23,14 @@ Repo $GUARDRAILS_HOME/sicherung/zweige/<datum>/<repo>-<zeit>.refs (Commit und Na
 kennt, prueft es mit `git bundle verify` und loescht nur danach, je Zweig mit `branch -D`, wenn er noch auf demselben Commit steht und
 kein Worktree ihn ausgecheckt hat. Zweige, deren Reflog juenger als --alter-h ist, bleiben (frisch abgezweigt sieht gemergt aus).
 Das Bundle traegt nur, was origin/main nicht kennt: es braucht zum Wiederherstellen ein Repo mit diesen origin-Commits. Kennt origin/main alles, reicht die .refs-Datei (Git verweigert ein leeres Bundle).
+Ebenso schliesst er offene PRs nach main (`gh pr list --state open --base main`), deren Kopf seit --alter-h unbewegt ist und deren
+Inhalt schon ganz in origin/main steht (merge-tree wie oben, Kopf kein Vorfahr): Kopf vorher holen nach refs/aufraeumen/pr/<n>, in
+<repo>-prs-<zeit>.refs und Bundle sichern, dann `gh pr close` mit Kommentar; der Zweig auf GitHub bleibt (Reste 21.12.: von Hand
+nachgebaute PRs und PRs von Agenten, deren Inhalt auf anderem Weg auf main landete, blieben offen).
 Wiederherstellen: git fetch <bundle> 'refs/heads/*:refs/heads/*', bei reiner .refs-Datei git branch <name> <commit>.
 Stopp: touch $GUARDRAILS_HOME/worktrees-aufraeumen.off. Protokoll: eine Zeile je Lauf in $GUARDRAILS_HOME/run/worktrees-aufraeumen.jsonl. Ohne GUARDRAILS_ROOT oder --wurzel tut der Lauf nichts. Nur Standardbibliothek. Exit immer 0.
 """
+import calendar
 import json
 import os
 import shutil
@@ -232,17 +237,17 @@ def gemergte_zweige(repo, koepfe, ruhe_s=0, jetzt=None):
     return fertig
 
 
-def sichern(repo, zweige, ordner):
-    """Schreibt <ordner>/<repo>-<zeit>.refs und ein geprueftes Bundle mit allem, was origin/main nicht kennt. True, wenn gesichert."""
+def sichern(repo, refs, ordner, art=""):
+    """refs: {voller Ref-Name: commit}. Schreibt <ordner>/<repo>[-art]-<zeit>.refs und ein geprueftes Bundle mit allem, was
+    origin/main nicht kennt. True, wenn gesichert."""
     try:
         os.makedirs(ordner, mode=0o700, exist_ok=True)
-        basis = os.path.join(ordner, "%s-%s" % (os.path.basename(repo), time.strftime("%H%M%S")))
+        basis = os.path.join(ordner, "%s%s-%s" % (os.path.basename(repo), "-" + art if art else "", time.strftime("%H%M%S")))
         with open(basis + ".refs", "w") as f:
-            f.write("".join("%s refs/heads/%s\n" % (sha, z) for z, sha in sorted(zweige.items())))
+            f.write("".join("%s %s\n" % (sha, r) for r, sha in sorted(refs.items())))
     except OSError:
         return False
-    rc, _, fe = git_voll(repo, "bundle", "create", "-q", basis + ".bundle", *["refs/heads/" + z for z in sorted(zweige)],
-                         "--not", "refs/remotes/origin/main", frist=600)
+    rc, _, fe = git_voll(repo, "bundle", "create", "-q", basis + ".bundle", *sorted(refs), "--not", "refs/remotes/origin/main", frist=600)
     if rc:
         return "empty bundle" in fe   # origin/main kennt alles: die .refs-Datei reicht
     return git(repo, "bundle", "verify", "-q", basis + ".bundle", frist=600)[0] == 0
@@ -253,7 +258,7 @@ def zweige_aufraeumen(repo, trocken, koepfe, ordner, ruhe_s=0):
     zweige = gemergte_zweige(repo, koepfe, ruhe_s)
     if trocken or not zweige:
         return sorted(zweige)
-    if not sichern(repo, zweige, ordner):
+    if not sichern(repo, {"refs/heads/" + z: sha for z, sha in zweige.items()}, ordner):
         return []
     # direkt davor: hat eine parallele Sitzung seit der Liste committet, bleibt der Zweig; branch -D verweigert einen Zweig, den
     # inzwischen ein Worktree ausgecheckt hat (update-ref -d tat das nicht, Sicherheitspruefung 21.12.)
@@ -261,11 +266,73 @@ def zweige_aufraeumen(repo, trocken, koepfe, ordner, ruhe_s=0):
             if git(repo, "rev-parse", "-q", "--verify", "refs/heads/" + z)[1].strip() == sha and git(repo, "branch", "-D", z)[0] == 0]
 
 
-def lauf(wurzel, trocken, alter_h, koepfe=pr_koepfe, sicherung=SICHERUNG):
+PR_REF = "refs/aufraeumen/pr/"   # lokale Sicherung des Kopfs jedes geschlossenen PRs
+PR_KOMMENTAR = ("Geschlossen vom Worktree-Aufraeumer: der Inhalt dieses PRs steht schon vollstaendig auf main (git merge-tree gegen "
+                "main %s ergibt genau dessen Baum). Der Kopf %s ist lokal gesichert (%s%d und Bundle). Fehlt doch etwas: wieder oeffnen.")
+
+
+def offene_prs(repo):
+    """[{number, headRefOid, updatedAt}] offener PRs nach main; leer ohne GitHub-Remote, ohne gh oder bei jedem Fehler."""
+    rc, url = git(repo, "remote", "get-url", "origin")
+    if rc or "github.com" not in url:
+        return []
+    try:
+        p = subprocess.run([GH, "pr", "list", "--state", "open", "--base", "main", "--limit", "300", "--json",
+                            "number,headRefOid,updatedAt"], cwd=repo, capture_output=True, text=True, timeout=90)
+        return [x for x in json.loads(p.stdout) if isinstance(x.get("number"), int) and x.get("headRefOid")] if p.returncode == 0 else []
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError):
+        return []
+
+
+def pr_schliessen(repo, nummer, kommentar):
+    try:
+        return subprocess.run([GH, "pr", "close", str(nummer), "--comment", kommentar], cwd=repo, capture_output=True,
+                              text=True, timeout=90).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def iso_sekunden(text):
+    try:
+        return calendar.timegm(time.strptime(text[:19], "%Y-%m-%dT%H:%M:%S"))   # GitHub liefert UTC mit Z
+    except (TypeError, ValueError):
+        return None
+
+
+def prs_aufraeumen(repo, trocken, ordner, ruhe_s, prs=offene_prs, schliessen=pr_schliessen, jetzt=None):
+    """Schliesst offene PRs nach main, deren Inhalt schon ganz in origin/main steht und die seit ruhe_s unbewegt sind (Fall:
+    von Hand nachgebaute PRs und Agenten-PRs, deren Inhalt auf anderem Weg auf main landete). Kopf vorher als Ref und im Bundle gesichert.
+    Gibt die Nummern zurueck (trocken: die Kandidaten)."""
+    jetzt = jetzt or time.time()
+    fertig = {}
+    for pr in prs(repo):
+        n, sha = pr["number"], pr["headRefOid"]
+        geaendert = iso_sekunden(pr.get("updatedAt") or "")
+        if geaendert is None or jetzt - geaendert < ruhe_s:
+            continue
+        if git(repo, "fetch", "-q", "origin", "+refs/pull/%d/head:%s%d" % (n, PR_REF, n), frist=120)[0] != 0:
+            continue
+        if git(repo, "rev-parse", "-q", "--verify", "%s%d" % (PR_REF, n))[1].strip() != sha:
+            continue   # der PR hat sich seit der Liste bewegt
+        if gemergt(repo, sha, frozenset()) and git(repo, "merge-base", "--is-ancestor", sha, "origin/main")[0] != 0:
+            fertig[n] = sha   # Vorfahr hiesse: GitHub schliesst ihn selbst als gemergt
+        else:
+            git(repo, "update-ref", "-d", "%s%d" % (PR_REF, n))
+    if trocken or not fertig:
+        for n in fertig if trocken else ():
+            git(repo, "update-ref", "-d", "%s%d" % (PR_REF, n))
+        return sorted(fertig)
+    if not sichern(repo, {"%s%d" % (PR_REF, n): sha for n, sha in fertig.items()}, ordner, "prs"):
+        return []
+    haupt = git(repo, "rev-parse", "--short", "origin/main")[1].strip()
+    return [n for n, sha in sorted(fertig.items()) if schliessen(repo, n, PR_KOMMENTAR % (haupt, sha[:10], PR_REF, n))]
+
+
+def lauf(wurzel, trocken, alter_h, koepfe=pr_koepfe, sicherung=SICHERUNG, prs=offene_prs, schliessen=pr_schliessen):
     jetzt = time.time()
     ordner = os.path.join(sicherung, time.strftime("%Y-%m-%d"))
     cwds = cwd_pfade()
-    erg = {"zeit": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "trocken": trocken, "entfernt": [], "bleibt": {}, "fehler": [], "fehler_grund": {}, "ignoriert_entfernt": [], "zweige_entfernt": []}
+    erg = {"zeit": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "trocken": trocken, "entfernt": [], "bleibt": {}, "fehler": [], "fehler_grund": {}, "ignoriert_entfernt": [], "zweige_entfernt": [], "prs_geschlossen": []}
     for name in sorted(os.listdir(wurzel)):
         repo = os.path.join(wurzel, name)
         if not os.path.isdir(os.path.join(repo, ".git")):
@@ -292,6 +359,7 @@ def lauf(wurzel, trocken, alter_h, koepfe=pr_koepfe, sicherung=SICHERUNG):
         git(repo, "worktree", "prune")
         if geholt:  # ohne frisches origin/main keine Zweige löschen (ein altes origin/main kann verlorene Commits tragen)
             erg["zweige_entfernt"] += ["%s: %s" % (name, z) for z in zweige_aufraeumen(repo, trocken, k, ordner, alter_h * 3600)]
+            erg["prs_geschlossen"] += ["%s: #%d" % (name, n) for n in prs_aufraeumen(repo, trocken, ordner, alter_h * 3600, prs, schliessen)]
     return erg
 
 
@@ -312,7 +380,7 @@ def main(args):
         try:
             os.makedirs(os.path.dirname(PROTOKOLL), exist_ok=True)
             with open(PROTOKOLL, "a") as f:
-                f.write(json.dumps({**erg, "bleibt": len(erg["bleibt"]), "ignoriert_entfernt": len(erg["ignoriert_entfernt"]), "zweige_entfernt": len(erg["zweige_entfernt"])}) + "\n")
+                f.write(json.dumps({**erg, "bleibt": len(erg["bleibt"]), "ignoriert_entfernt": len(erg["ignoriert_entfernt"]), "zweige_entfernt": len(erg["zweige_entfernt"])}) + "\n")   # prs_geschlossen bleibt als Liste
         except OSError:
             pass
     if js:
@@ -324,6 +392,8 @@ def main(args):
             print("  weg: " + p)
         for p in erg["ignoriert_entfernt"]:
             print("  nur Ordner weg: " + p)
+        for z in erg["prs_geschlossen"]:
+            print("  PR %s: %s" % ("waere zu" if trocken else "geschlossen", z))
         for z in erg["zweige_entfernt"]:
             print("  Zweig weg: " + z)
         for p, g in erg["fehler_grund"].items():

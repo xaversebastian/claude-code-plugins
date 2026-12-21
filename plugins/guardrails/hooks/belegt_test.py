@@ -41,7 +41,7 @@ case "$GH_ART" in
 esac
 '''
 LANGSAM = '''#!/bin/sh
-sleep 5
+sleep 20
 exec %s "$@"
 ''' % GIT
 
@@ -318,7 +318,7 @@ class Belegt(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(self.erste(aus), "unbekannt")
         self.assertIn("Zeitgrenze", aus)
-        self.assertLess(self.dauer, 4.0)
+        self.assertLess(self.dauer, 10.0)  # Abstand zu sleep 20: unter Last (load 23) brauchte schon der Start ueber 3 s
 
     def test_zeitgrenze_sagt_sofort_weiter_mit_worktree(self):  # unbekannt hiess bei Sitzungen "warten"
         self.langsam = True

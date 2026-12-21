@@ -51,9 +51,32 @@ class T(unittest.TestCase):
             if os.path.exists(k):
                 os.utime(k, (old, old))
 
-    def run_(self, trocken=False, alter=4.0, koepfe=()):
+    def run_(self, trocken=False, alter=4.0, koepfe=(), prs=(), geschlossen=None):
         self.sicherung = os.path.join(self.d, "sicherung")
-        return wa.lauf(self.wurzel, trocken, alter, koepfe=lambda repo: set(koepfe), sicherung=self.sicherung)
+        zu = geschlossen if geschlossen is not None else []
+        return wa.lauf(self.wurzel, trocken, alter, koepfe=lambda repo: set(koepfe), sicherung=self.sicherung,
+                       prs=lambda repo: list(prs), schliessen=lambda repo, n, k: zu.append((n, k)) is None)
+
+    def pr(self, n, inhalt, auf_main=False, alt=True):
+        """PR n auf origin (refs/pull/n/head) mit Datei f=inhalt; auf_main: derselbe Inhalt landet per eigenem Commit auf main."""
+        p = os.path.join(self.d, "pr%d" % n)
+        g(self.repo, "worktree", "add", "-q", "--detach", p, "main")
+        open(os.path.join(p, "f%d" % n), "w").write(inhalt)
+        g(p, "add", "-A")
+        g(p, "commit", "-q", "-m", "pr %d" % n)
+        g(p, "push", "-q", "origin", "HEAD:refs/pull/%d/head" % n)
+        sha = subprocess.run(["git", "-C", p, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        if auf_main:
+            g(p, "checkout", "-q", "--detach", "origin/main")
+            g(p, "fetch", "-q", "origin")
+            g(p, "checkout", "-q", "--detach", "origin/main")
+            open(os.path.join(p, "f%d" % n), "w").write(inhalt)
+            g(p, "add", "-A")
+            g(p, "commit", "-q", "-m", "nachgebaut %d" % n)
+            g(p, "push", "-q", "origin", "HEAD:main")
+        g(self.repo, "worktree", "remove", "--force", p)
+        zeit = time.time() - (10 * 3600 if alt else 60)
+        return {"number": n, "headRefOid": sha, "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(zeit))}
 
     def sha(self, ref):
         return subprocess.run(["git", "-C", self.repo, "rev-parse", ref], capture_output=True, text=True).stdout.strip()
@@ -372,6 +395,33 @@ class T(unittest.TestCase):
         finally:
             wa.sichern = alt
         self.assertIn("fertig", self.zweige())
+
+    def test_pr_mit_inhalt_auf_main_wird_gesichert_und_geschlossen(self):
+        zu = []
+        a = self.pr(7, "nachgebaut\n", auf_main=True)
+        b = self.pr(8, "eigener inhalt\n")
+        c = self.pr(9, "frisch\n", auf_main=True, alt=False)
+        e = self.run_(prs=[a, b, c], geschlossen=zu)
+        self.assertEqual(e["prs_geschlossen"], ["r: #7"])
+        self.assertEqual([n for n, _ in zu], [7])
+        self.assertIn(a["headRefOid"][:10], zu[0][1])
+        self.assertEqual(self.sha("refs/aufraeumen/pr/7"), a["headRefOid"])
+        self.assertNotEqual(subprocess.run(["git", "-C", self.repo, "rev-parse", "-q", "--verify", "refs/aufraeumen/pr/8"]).returncode, 0)
+        refs = [f for f in self.gesichert(".refs") if "-prs-" in f]
+        self.assertIn("%s refs/aufraeumen/pr/7" % a["headRefOid"], open(refs[0]).read())
+
+    def test_pr_trocken_schliesst_nichts(self):
+        zu = []
+        a = self.pr(7, "nachgebaut\n", auf_main=True)
+        self.assertEqual(self.run_(trocken=True, prs=[a], geschlossen=zu)["prs_geschlossen"], ["r: #7"])
+        self.assertEqual(zu, [])
+
+    def test_pr_der_sich_bewegt_hat_bleibt(self):
+        zu = []
+        a = self.pr(7, "nachgebaut\n", auf_main=True)
+        a["headRefOid"] = "0" * 40
+        self.assertEqual(self.run_(prs=[a], geschlossen=zu)["prs_geschlossen"], [])
+        self.assertEqual(zu, [])
 
     def test_sicherung_scheitert_dann_bleibt_jeder_zweig(self):
         self.zweig("fertig")
