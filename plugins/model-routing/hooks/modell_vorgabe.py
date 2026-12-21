@@ -37,7 +37,7 @@ def modell_vorgabe(d):
         return ""
     return ("Agent-Aufruf mit model: %s, die Definition %s läuft auf %s. Das Modell steht im Kopf der Definition "
             "(%s); nimm den Unteragenten der Zeile und lass `model` weg: Plan und kritischer Teil worker-opus-high, "
-            "Gegenprüfung worker-opus, Bau worker-sonnet, mit Urteil worker-sonnet-xhigh, Textstapel worker-haiku, "
+            "Gegenprüfung worker-opus, Bau general-purpose, mit Urteil worker-sonnet-xhigh, Textstapel worker-haiku, "
             "Suche Explore. Gestaltung bleibt in der Sitzung." % (wunsch, typ, m.group(1), ROUTING))
 
 
