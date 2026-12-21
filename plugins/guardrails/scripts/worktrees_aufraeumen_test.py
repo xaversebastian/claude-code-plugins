@@ -32,6 +32,11 @@ class T(unittest.TestCase):
         g(self.repo, "remote", "add", "origin", bare)
         g(self.repo, "push", "-q", "origin", "main")
         self.wurzel = os.path.join(self.d, "wurzel")
+        # Reflog und Commits von vor 10 Stunden: frisch bewegte Zweige raeumt der Lauf nie
+        os.environ["GIT_COMMITTER_DATE"] = "%d +0000" % (time.time() - 10 * 3600)
+
+    def tearDown(self):
+        os.environ.pop("GIT_COMMITTER_DATE", None)
 
     def wt(self, name):
         p = os.path.join(self.repo, ".claude", "worktrees", name)
@@ -342,6 +347,31 @@ class T(unittest.TestCase):
         self.assertEqual(self.run_()["zweige_entfernt"], ["r: kopie"])
         self.assertIn("anders", self.zweige())
         self.assertEqual(len(self.gesichert(".bundle")), 1)
+
+    def test_frisch_bewegter_zweig_bleibt(self):
+        os.environ.pop("GIT_COMMITTER_DATE", None)
+        self.zweig("frisch")
+        self.assertEqual(self.run_()["zweige_entfernt"], [])
+        self.assertIn("frisch", self.zweige())
+
+    def test_tag_gleichen_namens_haelt_nichts_auf(self):
+        self.zweig("fertig")
+        g(self.repo, "tag", "fertig", "main")
+        self.assertEqual(self.run_()["zweige_entfernt"], ["r: fertig"])
+
+    def test_ausgecheckter_zweig_wird_nicht_geloescht(self):
+        self.zweig("fertig")
+        alt = wa.sichern
+        p = os.path.join(self.d, "spaet")
+        def sichern_dann_auschecken(*a):   # eine Sitzung checkt den Zweig aus, waehrend das Bundle entsteht
+            g(self.repo, "worktree", "add", "-q", p, "fertig")
+            return alt(*a)
+        wa.sichern = sichern_dann_auschecken
+        try:
+            self.assertEqual(self.run_()["zweige_entfernt"], [])
+        finally:
+            wa.sichern = alt
+        self.assertIn("fertig", self.zweige())
 
     def test_sicherung_scheitert_dann_bleibt_jeder_zweig(self):
         self.zweig("fertig")

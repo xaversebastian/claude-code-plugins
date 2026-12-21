@@ -20,8 +20,9 @@ gemergten PRs (`gh pr list --state merged`, ein Aufruf je Repo; Squash-Merges st
 (`git merge-tree --write-tree origin/main <zweig>` ergibt genau den Baum von origin/main). Ein Worktree, dessen HEAD so gemergt ist, gilt
 ebenso als auf origin. Vor dem Loeschen schreibt der Lauf je
 Repo $GUARDRAILS_HOME/sicherung/zweige/<datum>/<repo>-<zeit>.refs (Commit und Name je Zweig) und ein `git bundle` mit allem, was origin/main nicht
-kennt, prueft es mit `git bundle verify` und loescht nur danach, je Zweig mit `update-ref -d <ref> <commit>` (hat sich der Zweig seit der
-Liste bewegt, bleibt er). Kennt origin/main alles, reicht die .refs-Datei (Git verweigert ein leeres Bundle).
+kennt, prueft es mit `git bundle verify` und loescht nur danach, je Zweig mit `branch -D`, wenn er noch auf demselben Commit steht und
+kein Worktree ihn ausgecheckt hat. Zweige, deren Reflog juenger als --alter-h ist, bleiben (frisch abgezweigt sieht gemergt aus).
+Das Bundle traegt nur, was origin/main nicht kennt: es braucht zum Wiederherstellen ein Repo mit diesen origin-Commits. Kennt origin/main alles, reicht die .refs-Datei (Git verweigert ein leeres Bundle).
 Wiederherstellen: git fetch <bundle> 'refs/heads/*:refs/heads/*', bei reiner .refs-Datei git branch <name> <commit>.
 Stopp: touch $GUARDRAILS_HOME/worktrees-aufraeumen.off. Protokoll: eine Zeile je Lauf in $GUARDRAILS_HOME/run/worktrees-aufraeumen.jsonl. Ohne GUARDRAILS_ROOT oder --wurzel tut der Lauf nichts. Nur Standardbibliothek. Exit immer 0.
 """
@@ -47,7 +48,8 @@ ENTFERNEN_FRIST = 1800  # git worktree remove ohne Zeitabbruch nach 60 s: ein Ab
 
 def git_voll(repo, *args, frist=60):
     try:
-        p = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, timeout=frist)
+        p = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, timeout=frist,
+                           env=dict(os.environ, LC_ALL="C"))   # Meldungen wie "empty bundle" auf Englisch
         return p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired:
         return 1, "", "Zeitgrenze %d s" % frist
@@ -186,7 +188,7 @@ def pr_koepfe(repo):
     if rc or "github.com" not in url:
         return set()
     try:
-        p = subprocess.run([GH, "pr", "list", "--state", "merged", "--limit", "1000", "--json", "headRefOid"], cwd=repo,
+        p = subprocess.run([GH, "pr", "list", "--state", "merged", "--base", "main", "--limit", "1000", "--json", "headRefOid"], cwd=repo,
                            capture_output=True, text=True, timeout=90)
         return {x["headRefOid"] for x in json.loads(p.stdout) if x.get("headRefOid")} if p.returncode == 0 else set()
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
@@ -205,9 +207,17 @@ def gemergt(repo, sha, koepfe):
     return rc == 0 and rc2 == 0 and baum.split("\n")[0].strip() == ziel.strip()
 
 
-def gemergte_zweige(repo, koepfe):
-    """{zweig: commit} lokaler Zweige ohne Worktree, die in origin/main stecken oder Kopf eines gemergten PRs sind."""
-    rc, out = git(repo, "for-each-ref", "refs/heads", "--format=%(refname:short)%09%(objectname)%09%(worktreepath)")
+def zuletzt_bewegt(repo, zweig):
+    """Sekunden seit 1970 des juengsten Reflog-Eintrags des Zweigs, 0 ohne Reflog."""
+    rc, out = git(repo, "reflog", "-1", "--date=unix", "--format=%gd", "refs/heads/" + zweig)
+    ziffern = "".join(c for c in out if c.isdigit())
+    return int(ziffern) if rc == 0 and ziffern else 0
+
+
+def gemergte_zweige(repo, koepfe, ruhe_s=0, jetzt=None):
+    """{zweig: commit} lokaler Zweige ohne Worktree, die gemergt sind und seit ruhe_s unbewegt (frisch abgezweigt sieht gemergt aus)."""
+    jetzt = jetzt or time.time()
+    rc, out = git(repo, "for-each-ref", "refs/heads", "--format=%(refname:lstrip=2)%09%(objectname)%09%(worktreepath)")
     if rc:
         return {}
     fertig = {}
@@ -217,7 +227,7 @@ def gemergte_zweige(repo, koepfe):
         if not z or not sha or wt or z == "main" or z.startswith(GESCHUETZT_PRAEFIX):  # wt: in einem Worktree ausgecheckt
             continue
         # gegen origin/main, nicht gegen das Haupt-HEAD: das hinkt oft hinterher
-        if gemergt(repo, sha, koepfe):
+        if gemergt(repo, sha, koepfe) and jetzt - zuletzt_bewegt(repo, z) >= ruhe_s:
             fertig[z] = sha
     return fertig
 
@@ -238,15 +248,17 @@ def sichern(repo, zweige, ordner):
     return git(repo, "bundle", "verify", "-q", basis + ".bundle", frist=600)[0] == 0
 
 
-def zweige_aufraeumen(repo, trocken, koepfe, ordner):
+def zweige_aufraeumen(repo, trocken, koepfe, ordner, ruhe_s=0):
     """Sichert und loescht gemergte lokale Zweige ohne Worktree; gibt die Namen zurueck (trocken: die Kandidaten)."""
-    zweige = gemergte_zweige(repo, koepfe)
+    zweige = gemergte_zweige(repo, koepfe, ruhe_s)
     if trocken or not zweige:
         return sorted(zweige)
     if not sichern(repo, zweige, ordner):
         return []
-    # update-ref mit altem Wert: hat eine parallele Sitzung seit der Liste committet, bleibt der Zweig
-    return [z for z, sha in sorted(zweige.items()) if git(repo, "update-ref", "-d", "refs/heads/" + z, sha)[0] == 0]
+    # direkt davor: hat eine parallele Sitzung seit der Liste committet, bleibt der Zweig; branch -D verweigert einen Zweig, den
+    # inzwischen ein Worktree ausgecheckt hat (update-ref -d tat das nicht, Sicherheitspruefung 21.12.)
+    return [z for z, sha in sorted(zweige.items())
+            if git(repo, "rev-parse", "-q", "--verify", "refs/heads/" + z)[1].strip() == sha and git(repo, "branch", "-D", z)[0] == 0]
 
 
 def lauf(wurzel, trocken, alter_h, koepfe=pr_koepfe, sicherung=SICHERUNG):
@@ -279,7 +291,7 @@ def lauf(wurzel, trocken, alter_h, koepfe=pr_koepfe, sicherung=SICHERUNG):
             erg["entfernt"].append(w["pfad"])   # sein Zweig geht unten mit den gemergten Zweigen, gesichert
         git(repo, "worktree", "prune")
         if geholt:  # ohne frisches origin/main keine Zweige löschen (ein altes origin/main kann verlorene Commits tragen)
-            erg["zweige_entfernt"] += ["%s: %s" % (name, z) for z in zweige_aufraeumen(repo, trocken, k, ordner)]
+            erg["zweige_entfernt"] += ["%s: %s" % (name, z) for z in zweige_aufraeumen(repo, trocken, k, ordner, alter_h * 3600)]
     return erg
 
 
