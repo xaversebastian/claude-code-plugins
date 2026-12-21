@@ -46,8 +46,15 @@ class T(unittest.TestCase):
             if os.path.exists(k):
                 os.utime(k, (old, old))
 
-    def run_(self, trocken=False, alter=4.0):
-        return wa.lauf(self.wurzel, trocken, alter)
+    def run_(self, trocken=False, alter=4.0, koepfe=()):
+        self.sicherung = os.path.join(self.d, "sicherung")
+        return wa.lauf(self.wurzel, trocken, alter, koepfe=lambda repo: set(koepfe), sicherung=self.sicherung)
+
+    def sha(self, ref):
+        return subprocess.run(["git", "-C", self.repo, "rev-parse", ref], capture_output=True, text=True).stdout.strip()
+
+    def gesichert(self, endung):
+        return [os.path.join(r, f) for r, _, fs in os.walk(self.sicherung) for f in fs if f.endswith(endung)]
 
     def test_gemergt_sauber_wird_entfernt(self):
         p = self.wt("a")
@@ -236,7 +243,7 @@ class T(unittest.TestCase):
         if kw.get("neu"):
             p = os.path.join(self.d, "tmp-" + name.replace("/", "-"))
             g(self.repo, "worktree", "add", "-q", p, name)
-            g(p, "commit", "-q", "--allow-empty", "-m", "nur lokal")
+            g(p, "commit", "-q", "--allow-empty", "-m", "nur lokal " + name)  # eigener Text: gleiche Sekunde gaebe sonst denselben Commit
             g(self.repo, "worktree", "remove", "--force", p)
 
     def zweige(self):
@@ -268,6 +275,78 @@ class T(unittest.TestCase):
     def test_trocken_loescht_keinen_zweig(self):
         self.zweig("fertig")
         self.assertEqual(self.run_(trocken=True)["zweige_entfernt"], ["r: fertig"])
+        self.assertIn("fertig", self.zweige())
+
+    # --- Reste 21.12.: Squash-Merges ueber gemergte PRs, Sicherung vor jedem Loeschen ---
+    def test_gemergter_zweig_wird_vor_dem_loeschen_als_refs_gesichert(self):
+        self.zweig("fertig")
+        sha = self.sha("fertig")
+        self.assertEqual(self.run_()["zweige_entfernt"], ["r: fertig"])
+        refs = self.gesichert(".refs")
+        self.assertEqual(len(refs), 1)
+        self.assertEqual(open(refs[0]).read(), "%s refs/heads/fertig\n" % sha)
+        self.assertEqual(self.gesichert(".bundle"), [])   # origin/main kennt alles: kein leeres Bundle
+
+    def test_squash_gemergter_zweig_geht_mit_bundle_und_ist_wiederherstellbar(self):
+        self.zweig("squash", neu=True)
+        self.zweig("offen", neu=True)
+        sha = self.sha("squash")
+        e = self.run_(koepfe=[sha])
+        self.assertEqual(e["zweige_entfernt"], ["r: squash"])
+        self.assertEqual(self.zweige(), {"main", "offen"})
+        b = self.gesichert(".bundle")
+        self.assertEqual(len(b), 1)
+        g(self.repo, "fetch", "-q", b[0], "refs/heads/squash:refs/heads/zurueck")
+        self.assertEqual(self.sha("zurueck"), sha)
+
+    def test_worktree_mit_kopf_eines_gemergten_prs_wird_entfernt_und_sein_zweig_gesichert(self):
+        p = self.wt("a")
+        g(p, "commit", "-q", "--allow-empty", "-m", "squash-gemergt")
+        self.altern(p, "a")
+        sha = subprocess.run(["git", "-C", p, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        e = self.run_(koepfe=[sha])
+        self.assertEqual((e["entfernt"], e["zweige_entfernt"]), ([p], ["r: claude/a"]))
+        self.assertIn("%s refs/heads/claude/a" % sha, open(self.gesichert(".refs")[0]).read())
+
+    def test_ungemergter_zweig_eines_entfernten_worktrees_bleibt(self):
+        p = self.wt("a")
+        g(p, "commit", "-q", "--allow-empty", "-m", "neu")
+        g(p, "push", "-q", "origin", "claude/a")
+        self.altern(p, "a")
+        e = self.run_()
+        self.assertEqual((e["entfernt"], e["zweige_entfernt"]), ([p], []))
+        self.assertIn("claude/a", self.zweige())
+
+    def test_zweig_dessen_inhalt_schon_in_main_ist_geht_mit_bundle(self):
+        self.zweig("kopie")
+        p = os.path.join(self.d, "tmp-k")
+        g(self.repo, "worktree", "add", "-q", p, "kopie")
+        open(os.path.join(p, "f"), "w").write("gleich\n")
+        g(p, "add", "f")
+        g(p, "commit", "-q", "-m", "auf dem Zweig")
+        g(self.repo, "worktree", "remove", "--force", p)
+        q = os.path.join(self.d, "tmp-m")
+        g(self.repo, "worktree", "add", "-q", "--detach", q, "main")
+        open(os.path.join(q, "f"), "w").write("gleich\n")
+        g(q, "add", "f")
+        g(q, "commit", "-q", "-m", "derselbe Inhalt, anderer Commit")
+        g(q, "push", "-q", "origin", "HEAD:main")
+        g(self.repo, "worktree", "remove", "--force", q)
+        self.zweig("anders", neu=True)
+        p2 = os.path.join(self.d, "tmp-a")
+        g(self.repo, "worktree", "add", "-q", p2, "anders")
+        open(os.path.join(p2, "f"), "w").write("anders\n")
+        g(p2, "add", "f")
+        g(p2, "commit", "-q", "-m", "anderer Inhalt")
+        g(self.repo, "worktree", "remove", "--force", p2)
+        self.assertEqual(self.run_()["zweige_entfernt"], ["r: kopie"])
+        self.assertIn("anders", self.zweige())
+        self.assertEqual(len(self.gesichert(".bundle")), 1)
+
+    def test_sicherung_scheitert_dann_bleibt_jeder_zweig(self):
+        self.zweig("fertig")
+        open(os.path.join(self.d, "sicherung"), "w").write("eine Datei statt eines Ordners")
+        self.assertEqual(self.run_()["zweige_entfernt"], [])
         self.assertIn("fertig", self.zweige())
 
 

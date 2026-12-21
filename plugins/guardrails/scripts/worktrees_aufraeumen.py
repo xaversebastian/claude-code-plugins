@@ -14,8 +14,15 @@ Bei Worktrees, die so nicht entfernt werden duerfen, weil sie offene Aenderungen
 und neu erzeugbaren Ordner node_modules, .next und .turbo (nie Symlinks, nie etwas mit versionierten Dateien darin); alle anderen
 Dateien bleiben. Vor einem Entfernen geschieht dasselbe, damit git worktree remove nicht in die Zeitgrenze laeuft (Befund 2026-11-30:
 60 s reichten bei grossen node_modules nicht, der Abbruch liess halb geloeschte Worktrees zurueck, die danach nie mehr sauber waren).
-Danach loescht der Lauf je Repo gemergte lokale Zweige ohne Worktree (git branch --merged origin/main, danach branch -D; nie main, nie
-sicherung/, verwaist/, pin/, nie ein Zweig, den ein Worktree ausgecheckt hat).
+Danach loescht der Lauf je Repo gemergte lokale Zweige ohne Worktree (nie main, nie sicherung/, verwaist/, pin/, nie ein Zweig, den ein
+Worktree ausgecheckt hat), auch die Zweige der eben entfernten Worktrees. Gemergt heisst: in origin/main enthalten, Kopf eines
+gemergten PRs (`gh pr list --state merged`, ein Aufruf je Repo; Squash-Merges stehen sonst nie in origin/main) oder inhaltlich drin
+(`git merge-tree --write-tree origin/main <zweig>` ergibt genau den Baum von origin/main). Ein Worktree, dessen HEAD so gemergt ist, gilt
+ebenso als auf origin. Vor dem Loeschen schreibt der Lauf je
+Repo $GUARDRAILS_HOME/sicherung/zweige/<datum>/<repo>-<zeit>.refs (Commit und Name je Zweig) und ein `git bundle` mit allem, was origin/main nicht
+kennt, prueft es mit `git bundle verify` und loescht nur danach, je Zweig mit `update-ref -d <ref> <commit>` (hat sich der Zweig seit der
+Liste bewegt, bleibt er). Kennt origin/main alles, reicht die .refs-Datei (Git verweigert ein leeres Bundle).
+Wiederherstellen: git fetch <bundle> 'refs/heads/*:refs/heads/*', bei reiner .refs-Datei git branch <name> <commit>.
 Stopp: touch $GUARDRAILS_HOME/worktrees-aufraeumen.off. Protokoll: eine Zeile je Lauf in $GUARDRAILS_HOME/run/worktrees-aufraeumen.jsonl. Ohne GUARDRAILS_ROOT oder --wurzel tut der Lauf nichts. Nur Standardbibliothek. Exit immer 0.
 """
 import json
@@ -33,6 +40,8 @@ PROTOKOLL = os.path.join(STAAT, "run", "worktrees-aufraeumen.jsonl")
 MARKE = os.sep + os.path.join(".claude", "worktrees") + os.sep
 NEU_ERZEUGBAR = ("node_modules", ".next", ".turbo")
 GESCHUETZT_PRAEFIX = ("sicherung/", "verwaist/", "pin/")
+SICHERUNG = os.path.join(STAAT, "sicherung", "zweige")
+GH = shutil.which("gh") or "/opt/homebrew/bin/gh"   # launchd kennt /opt/homebrew/bin nicht im PATH
 ENTFERNEN_FRIST = 1800  # git worktree remove ohne Zeitabbruch nach 60 s: ein Abbruch laesst einen halb geloeschten Worktree stehen
 
 
@@ -96,7 +105,7 @@ FREMD = "fremder Worktree, nur Ordner"
 GRUND_NUR_ORDNER = ("offene Aenderungen oder git status fehlgeschlagen", "HEAD nicht auf origin", FREMD)
 
 
-def pruefe(repo, w, cwds, jetzt, alter_s, fremd=False):
+def pruefe(repo, w, cwds, jetzt, alter_s, fremd=False, koepfe=frozenset()):
     """None = entfernen, sonst der Grund, warum der Worktree stehen bleibt."""
     wt = w["pfad"]
     if (MARKE not in wt + os.sep and not fremd) or not os.path.isdir(wt):
@@ -117,7 +126,8 @@ def pruefe(repo, w, cwds, jetzt, alter_s, fremd=False):
         return "offene Aenderungen oder git status fehlgeschlagen"
     rc, out = git(wt, "branch", "-r", "--contains", "HEAD")
     if rc or not any(l.strip().startswith("origin/") and "->" not in l for l in out.splitlines()):
-        return "HEAD nicht auf origin"
+        if not gemergt(repo, git(wt, "rev-parse", "HEAD")[1].strip(), koepfe):   # Squash-Merge oder Inhalt schon drin
+            return "HEAD nicht auf origin"
     return None
 
 
@@ -170,27 +180,78 @@ def ignoriertes_loeschen(wt, trocken):
     return echt
 
 
-def zweige_aufraeumen(repo, trocken):
-    """Loescht gemergte lokale Zweige (in origin/main enthalten, nichts geht verloren); gibt die Namen zurueck."""
-    rc, out = git(repo, "branch", "--merged", "origin/main", "--format=%(refname:short)%09%(worktreepath)")
+def pr_koepfe(repo):
+    """Kopf-Commits gemergter PRs des Repos; leer ohne GitHub-Remote, ohne gh oder bei jedem Fehler (dann zaehlt nur origin/main)."""
+    rc, url = git(repo, "remote", "get-url", "origin")
+    if rc or "github.com" not in url:
+        return set()
+    try:
+        p = subprocess.run([GH, "pr", "list", "--state", "merged", "--limit", "1000", "--json", "headRefOid"], cwd=repo,
+                           capture_output=True, text=True, timeout=90)
+        return {x["headRefOid"] for x in json.loads(p.stdout) if x.get("headRefOid")} if p.returncode == 0 else set()
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+        return set()
+
+
+def gemergt(repo, sha, koepfe):
+    """In origin/main enthalten, Kopf eines gemergten PRs oder inhaltlich schon in origin/main (Merge aendert nichts)."""
+    if sha in koepfe or git(repo, "merge-base", "--is-ancestor", sha, "origin/main")[0] == 0:
+        return True
+    rc, basis = git(repo, "merge-base", "origin/main", sha)
+    if rc or git(repo, "diff", "--quiet", basis.strip(), sha)[0] == 0:   # nur leere Commits: nichts, was inhaltlich drin sein koennte
+        return False
+    rc, baum = git(repo, "merge-tree", "--write-tree", "origin/main", sha)
+    rc2, ziel = git(repo, "rev-parse", "origin/main^{tree}")
+    return rc == 0 and rc2 == 0 and baum.split("\n")[0].strip() == ziel.strip()
+
+
+def gemergte_zweige(repo, koepfe):
+    """{zweig: commit} lokaler Zweige ohne Worktree, die in origin/main stecken oder Kopf eines gemergten PRs sind."""
+    rc, out = git(repo, "for-each-ref", "refs/heads", "--format=%(refname:short)%09%(objectname)%09%(worktreepath)")
     if rc:
-        return []
-    weg = []
+        return {}
+    fertig = {}
     for zeile in out.splitlines():
-        z, _, wt = zeile.partition("\t")
-        if not z or wt or z == "main" or z.startswith(GESCHUETZT_PRAEFIX):  # wt: in einem Worktree ausgecheckt
+        z, _, rest = zeile.partition("\t")
+        sha, _, wt = rest.partition("\t")
+        if not z or not sha or wt or z == "main" or z.startswith(GESCHUETZT_PRAEFIX):  # wt: in einem Worktree ausgecheckt
             continue
-        # -D statt -d: Das Haupt-HEAD hinkt oft hinter origin/main, dann hielte -d gemergte Zweige fuer ungemergt; --merged oben
-        # hat das gegen origin/main schon geprueft.
-        # direkt vor dem Löschen noch einmal: eine parallele Sitzung kann seit der Liste committet haben
-        if trocken or (git(repo, "merge-base", "--is-ancestor", "refs/heads/" + z, "origin/main")[0] == 0
-                       and git(repo, "branch", "-D", z)[0] == 0):
-            weg.append(z)
-    return weg
+        # gegen origin/main, nicht gegen das Haupt-HEAD: das hinkt oft hinterher
+        if gemergt(repo, sha, koepfe):
+            fertig[z] = sha
+    return fertig
 
 
-def lauf(wurzel, trocken, alter_h):
+def sichern(repo, zweige, ordner):
+    """Schreibt <ordner>/<repo>-<zeit>.refs und ein geprueftes Bundle mit allem, was origin/main nicht kennt. True, wenn gesichert."""
+    try:
+        os.makedirs(ordner, mode=0o700, exist_ok=True)
+        basis = os.path.join(ordner, "%s-%s" % (os.path.basename(repo), time.strftime("%H%M%S")))
+        with open(basis + ".refs", "w") as f:
+            f.write("".join("%s refs/heads/%s\n" % (sha, z) for z, sha in sorted(zweige.items())))
+    except OSError:
+        return False
+    rc, _, fe = git_voll(repo, "bundle", "create", "-q", basis + ".bundle", *["refs/heads/" + z for z in sorted(zweige)],
+                         "--not", "refs/remotes/origin/main", frist=600)
+    if rc:
+        return "empty bundle" in fe   # origin/main kennt alles: die .refs-Datei reicht
+    return git(repo, "bundle", "verify", "-q", basis + ".bundle", frist=600)[0] == 0
+
+
+def zweige_aufraeumen(repo, trocken, koepfe, ordner):
+    """Sichert und loescht gemergte lokale Zweige ohne Worktree; gibt die Namen zurueck (trocken: die Kandidaten)."""
+    zweige = gemergte_zweige(repo, koepfe)
+    if trocken or not zweige:
+        return sorted(zweige)
+    if not sichern(repo, zweige, ordner):
+        return []
+    # update-ref mit altem Wert: hat eine parallele Sitzung seit der Liste committet, bleibt der Zweig
+    return [z for z, sha in sorted(zweige.items()) if git(repo, "update-ref", "-d", "refs/heads/" + z, sha)[0] == 0]
+
+
+def lauf(wurzel, trocken, alter_h, koepfe=pr_koepfe, sicherung=SICHERUNG):
     jetzt = time.time()
+    ordner = os.path.join(sicherung, time.strftime("%Y-%m-%d"))
     cwds = cwd_pfade()
     erg = {"zeit": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "trocken": trocken, "entfernt": [], "bleibt": {}, "fehler": [], "fehler_grund": {}, "ignoriert_entfernt": [], "zweige_entfernt": []}
     for name in sorted(os.listdir(wurzel)):
@@ -199,9 +260,10 @@ def lauf(wurzel, trocken, alter_h):
             continue
         liste = worktrees(repo)[1:]
         geholt = git(repo, "fetch", "origin", "--quiet", "--prune")[0] == 0
+        k = koepfe(repo) if geholt else set()
         for w in liste:
             fremd = MARKE not in w["pfad"] + os.sep
-            grund = pruefe(repo, w, cwds, jetzt, alter_h * 3600, fremd)
+            grund = pruefe(repo, w, cwds, jetzt, alter_h * 3600, fremd, k)
             if grund in GRUND_NUR_ORDNER:  # nicht entfernbar, aber ohne Prozess und aelter als die Frist: Neu-Erzeugbares weg
                 erg["ignoriert_entfernt"] += ignoriertes_loeschen(w["pfad"], trocken)
             if grund:
@@ -214,12 +276,10 @@ def lauf(wurzel, trocken, alter_h):
                     erg["fehler"].append(w["pfad"])
                     erg["fehler_grund"][w["pfad"]] = (fe.strip().splitlines() or ["?"])[0][:200]
                     continue
-                if w.get("zweig"):
-                    git(repo, "branch", "-d", w["zweig"])  # -d: Git verweigert, was nicht gemergt ist
-            erg["entfernt"].append(w["pfad"])
+            erg["entfernt"].append(w["pfad"])   # sein Zweig geht unten mit den gemergten Zweigen, gesichert
         git(repo, "worktree", "prune")
         if geholt:  # ohne frisches origin/main keine Zweige löschen (ein altes origin/main kann verlorene Commits tragen)
-            erg["zweige_entfernt"] += ["%s: %s" % (name, z) for z in zweige_aufraeumen(repo, trocken)]
+            erg["zweige_entfernt"] += ["%s: %s" % (name, z) for z in zweige_aufraeumen(repo, trocken, k, ordner)]
     return erg
 
 
