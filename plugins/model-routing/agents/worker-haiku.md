@@ -1,6 +1,6 @@
 ---
 name: worker-haiku
-description: "Fuer Textstapel, die die Sitzung sonst mit Lesen fuellen wuerden: Lesen, Inventur, Extraktion, Klassifikation und Zusammenfassung ueber viele Dateien, Logs, Mitschriften oder Postfaecher; ein, zwei Dateien liest die Sitzung selbst. Dazu kurzer mechanischer Bau mit hartem Testsignal (Umbenennen, Ersetzen nach Liste, Formatieren). Nie fuer Urteil, Plan, Gestaltung oder komplexes Coding; eine lange strikte Karte geht an worker-sonnet."
+description: "Fuer Textstapel, die die Sitzung sonst mit Lesen fuellen wuerden: Lesen, Inventur, Extraktion, Klassifikation und Zusammenfassung ueber viele Dateien, Logs, Mitschriften oder Postfaecher; ein, zwei Dateien liest die Sitzung selbst. Dazu kurzer mechanischer Bau mit hartem Testsignal (Umbenennen, Ersetzen nach Liste, Formatieren). Nie fuer Urteil, Plan, Gestaltung oder komplexes Coding; eine lange strikte Karte geht an general-purpose."
 model: haiku
 effort: high
 ---

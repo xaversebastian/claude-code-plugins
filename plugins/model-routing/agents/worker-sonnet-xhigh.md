@@ -1,6 +1,6 @@
 ---
 name: worker-sonnet-xhigh
-description: "Worker fuer Bau mit Urteil: Ursachenanalyse ausserhalb von Migration, Sicherheit, RLS, Auth und Zahlung, Abwaegung, den Rest einer Karte nach ihrem kritischen Teil, Recherche Belegen (Quellenurteil, Zahlentreue) und Bestaetigen roter Funde. Bau ohne Urteil geht an worker-sonnet."
+description: "Worker fuer Bau mit Urteil: Ursachenanalyse ausserhalb von Migration, Sicherheit, RLS, Auth und Zahlung, Abwaegung, den Rest einer Karte nach ihrem kritischen Teil, Recherche Belegen (Quellenurteil, Zahlentreue) und Bestaetigen roter Funde. Bau ohne Urteil geht an general-purpose."
 model: sonnet
 effort: xhigh
 ---

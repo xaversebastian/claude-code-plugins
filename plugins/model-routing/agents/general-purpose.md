@@ -1,6 +1,6 @@
 ---
 name: general-purpose
-description: "Allzweck-Agent fuer mehrstufige Aufgaben mit Bau, wie worker-sonnet. Suchen und Kartieren im Code uebernimmt Explore."
+description: "Erster Writer fuer jeden Bau mit Abnahme, sobald er mehr als eine Datei oder einen Pruefbefehl braucht: Bugfix, Verhalten, mehrere Dateien, Messung mit Skripten, Tests und Doku dazu. Gestaltung, Plan und Gespraech behaelt die Sitzung; Suchen und Kartieren im Code uebernimmt Explore; Bau mit Urteil geht an den Sonnet-Worker der Urteilsstufe, kritische Stellen (Migration, Sicherheit, RLS, Auth, Zahlung) an worker-opus-high."
 model: sonnet
 effort: high
 ---
