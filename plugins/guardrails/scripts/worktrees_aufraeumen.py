@@ -2,7 +2,7 @@
 # Generated from the maintainer's source by scripts/sync.sh; do not edit here, change the source and run --holen.
 """worktrees_aufraeumen.py: entfernt gemergte, saubere Claude-Worktrees in allen Repos unter GUARDRAILS_ROOT (oder --wurzel).
 
-Aufruf: python3 worktrees_aufraeumen.py [--trocken] [--wurzel <ordner>] [--alter-h <stunden>] [--json]
+Aufruf: python3 worktrees_aufraeumen.py [--trocken] [--wurzel <ordner>] [--alter-h <stunden>] [--json] [--help]
 Ein Worktree unter <repo>/.claude/worktrees/ wird entfernt (git worktree remove ohne --force, danach git branch -d),
 wenn alle Punkte stimmen: nicht gesperrt, git status --porcelain leer, HEAD in einem origin-Zweig enthalten
 (origin/main oder jeder andere Remote-Zweig, nach git fetch), juengste Aenderung (Ordner, HEAD, index) aelter als
@@ -28,11 +28,16 @@ Inhalt schon ganz in origin/main steht (merge-tree wie oben, Kopf kein Vorfahr):
 <repo>-prs-<zeit>.refs und Bundle sichern, dann `gh pr close` mit Kommentar; der Zweig auf GitHub bleibt (Reste 21.12.: von Hand
 nachgebaute PRs und PRs von Agenten, deren Inhalt auf anderem Weg auf main landete, blieben offen).
 Wiederherstellen: git fetch <bundle> 'refs/heads/*:refs/heads/*', bei reiner .refs-Datei git branch <name> <commit>.
+Ignorierte Dateien eines entfernten Worktrees, die weder neu erzeugbar noch gleich im Hauptcheckout sind, liegen danach unter
+$GUARDRAILS_HOME/sicherung/zweige/<datum>/<repo>-<worktree>-ignoriert/ (bis 500 MB, sonst bleibt der Worktree).
 Stopp: touch $GUARDRAILS_HOME/worktrees-aufraeumen.off. Protokoll: eine Zeile je Lauf in $GUARDRAILS_HOME/run/worktrees-aufraeumen.jsonl. Ohne GUARDRAILS_ROOT oder --wurzel tut der Lauf nichts. Nur Standardbibliothek. Exit immer 0.
 """
+import argparse
 import calendar
+import filecmp
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -93,7 +98,7 @@ def cwd_pfade():
         p = subprocess.run(["lsof", "-b", "-w", "-d", "cwd", "-Fn"], capture_output=True, text=True, timeout=60)
     except (subprocess.TimeoutExpired, OSError):
         return None
-    return [z[1:] for z in p.stdout.splitlines() if z.startswith("n/")]
+    return [z[1:] for z in p.stdout.splitlines() if z.startswith("n/")] or None   # leer heißt gescheitert, nie „niemand da“
 
 
 def juengste_aenderung(repo, wt):
@@ -109,6 +114,7 @@ def juengste_aenderung(repo, wt):
 
 
 FREMD = "fremder Worktree, nur Ordner"
+BILD_MAIN = os.sep + "bild-main" + os.sep   # der Bildvergleich nutzt Bau samt node_modules wieder
 GRUND_NUR_ORDNER = ("offene Aenderungen oder git status fehlgeschlagen", "HEAD nicht auf origin", FREMD)
 
 
@@ -187,6 +193,47 @@ def ignoriertes_loeschen(wt, trocken):
     return echt
 
 
+ERZEUGT_ORDNER = re.compile(r"(^|/)(node_modules|\.next[^/]*|\.turbo|__pycache__|\.temp|\.branches|\.build|\.swc|\.vercel|playwright-report|"
+                            r"test-results|coverage|DerivedData|xcuserdata|swiftpm/configuration|\.husky/_|\.(pytest|ruff)_cache)/")
+ERZEUGT_DATEI = re.compile(r"(^|/)(\.DS_Store|next-env\.d\.ts|[^/]*\.tsbuildinfo|tsconfig\.dist\.[^/]*\.json)$")
+REST_GRENZE = 500 * 2 ** 20
+
+
+def rest_sichern(repo, wt, ziel):
+    """Ignorierte Dateien zeigt git status nicht, worktree remove löscht sie endgültig (Bildbelege weg). Was weder neu erzeugbar
+    noch gleich im Hauptcheckout ist, geht vorher nach ziel. Gibt '' oder den Grund zurück, warum der Worktree stehen bleibt;
+    eine eigene Datei mit Zugangsdaten wird weder gelesen noch kopiert."""
+    rc, out = git(wt, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", frist=120)
+    if rc:
+        return "ignorierte Dateien nicht lesbar"
+    rest, groesse = [], 0
+    for rel in out.split("\0"):
+        pfad = os.path.join(wt, rel)
+        if not rel or ERZEUGT_ORDNER.search(rel) or ERZEUGT_DATEI.search(rel) or os.path.islink(pfad):
+            continue
+        if rel.endswith("/") or MARKE in os.sep + rel:
+            return "eigenes Repo oder Worktree darin: " + rel[:80]
+        if os.path.basename(rel).startswith(".env"):
+            return "eigene .env-Datei"
+        haupt = os.path.join(repo, rel)
+        try:
+            if os.path.isfile(haupt) and filecmp.cmp(pfad, haupt, shallow=False):
+                continue
+            groesse += os.path.getsize(pfad)
+        except OSError:
+            return "ignorierte Datei nicht lesbar"
+        rest.append(rel)
+    if groesse > REST_GRENZE:
+        return "ignorierte Dateien über %d MB" % (REST_GRENZE // 2 ** 20)
+    try:
+        for rel in rest:
+            os.makedirs(os.path.dirname(os.path.join(ziel, rel)), exist_ok=True)
+            shutil.copy2(os.path.join(wt, rel), os.path.join(ziel, rel))
+    except OSError:
+        return "ignorierte Dateien nicht gesichert"
+    return ""
+
+
 def pr_koepfe(repo):
     """Kopf-Commits gemergter PRs des Repos; leer ohne GitHub-Remote, ohne gh oder bei jedem Fehler (dann zaehlt nur origin/main)."""
     rc, url = git(repo, "remote", "get-url", "origin")
@@ -215,8 +262,8 @@ def gemergt(repo, sha, koepfe):
 def zuletzt_bewegt(repo, zweig):
     """Sekunden seit 1970 des juengsten Reflog-Eintrags des Zweigs, 0 ohne Reflog."""
     rc, out = git(repo, "reflog", "-1", "--date=unix", "--format=%gd", "refs/heads/" + zweig)
-    ziffern = "".join(c for c in out if c.isdigit())
-    return int(ziffern) if rc == 0 and ziffern else 0
+    m = re.search(r"@\{(\d+)\}\s*$", out)   # nur die Zeit: Ziffern im Zweignamen ergaben ein Datum weit in der Zukunft
+    return int(m.group(1)) if rc == 0 and m else 0
 
 
 def gemergte_zweige(repo, koepfe, ruhe_s=0, jetzt=None):
@@ -343,6 +390,11 @@ def lauf(wurzel, trocken, alter_h, koepfe=pr_koepfe, sicherung=SICHERUNG, prs=of
         for w in liste:
             fremd = MARKE not in w["pfad"] + os.sep
             grund = pruefe(repo, w, cwds, jetzt, alter_h * 3600, fremd, k)
+            if fremd and BILD_MAIN in w["pfad"]:
+                erg["bleibt"][w["pfad"]] = grund or FREMD
+                continue
+            if not grund and not trocken:   # die Prozessliste vom Anfang ist nach fetch, gh und langem Löschen alt: direkt davor neu
+                grund = pruefe(repo, w, cwd_pfade(), time.time(), alter_h * 3600, fremd, k)
             if grund in GRUND_NUR_ORDNER:  # nicht entfernbar, aber ohne Prozess und aelter als die Frist: Neu-Erzeugbares weg
                 erg["ignoriert_entfernt"] += ignoriertes_loeschen(w["pfad"], trocken)
             if grund:
@@ -350,13 +402,18 @@ def lauf(wurzel, trocken, alter_h, koepfe=pr_koepfe, sicherung=SICHERUNG, prs=of
                 continue
             if not trocken:
                 ignoriertes_loeschen(w["pfad"], trocken)
+                grund = rest_sichern(repo, w["pfad"], os.path.join(ordner, "%s-%s-ignoriert" % (name, os.path.basename(w["pfad"]))))
+                if grund:
+                    erg["bleibt"][w["pfad"]] = grund
+                    continue
                 rc, _, fe = git_voll(repo, "worktree", "remove", w["pfad"], frist=ENTFERNEN_FRIST)
                 if rc:
                     erg["fehler"].append(w["pfad"])
                     erg["fehler_grund"][w["pfad"]] = (fe.strip().splitlines() or ["?"])[0][:200]
                     continue
             erg["entfernt"].append(w["pfad"])   # sein Zweig geht unten mit den gemergten Zweigen, gesichert
-        git(repo, "worktree", "prune")
+        if not trocken:   # ein verschobener Worktree behält drei Tage lang Index und losgelösten HEAD
+            git(repo, "worktree", "prune", "--expire", "3.days.ago")
         if geholt:  # ohne frisches origin/main keine Zweige löschen (ein altes origin/main kann verlorene Commits tragen)
             erg["zweige_entfernt"] += ["%s: %s" % (name, z) for z in zweige_aufraeumen(repo, trocken, k, ordner, alter_h * 3600)]
             erg["prs_geschlossen"] += ["%s: #%d" % (name, n) for n in prs_aufraeumen(repo, trocken, ordner, alter_h * 3600, prs, schliessen)]
@@ -364,14 +421,16 @@ def lauf(wurzel, trocken, alter_h, koepfe=pr_koepfe, sicherung=SICHERUNG, prs=of
 
 
 def main(args):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
+    ap.add_argument("--trocken", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--wurzel", default=WURZEL)
+    ap.add_argument("--alter-h", type=float, default=4.0)
+    a = ap.parse_args(args)   # --help und jede unbekannte Option enden hier, ohne zu löschen
+    trocken, js, wurzel, alter = a.trocken, a.json, a.wurzel, a.alter_h
     if os.path.exists(os.path.join(STAAT, "worktrees-aufraeumen.off")):
         print("aus (%s/worktrees-aufraeumen.off)" % STAAT)
         return 0
-    trocken, js, wurzel, alter = "--trocken" in args, "--json" in args, WURZEL, 4.0
-    if "--wurzel" in args:
-        wurzel = args[args.index("--wurzel") + 1]
-    if "--alter-h" in args:
-        alter = float(args[args.index("--alter-h") + 1])
     if not wurzel:
         print("keine Wurzel: GUARDRAILS_ROOT oder --wurzel <ordner> setzen")
         return 0

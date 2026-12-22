@@ -1,7 +1,7 @@
 ---
 name: worker-opus-high
 description: "Worker fuer einen Plan, den die Sitzung abgibt, und den kritischen Teil einer Karte samt Test und Ursachenanalyse dort (Migration, Sicherheit, RLS, Auth, Zahlung). Nicht fuer Ursachen anderswo oder den Rest der Karte; das Risiko einer Karte allein macht sie nicht zur Opus-Karte."
-model: opus
+model: claude-opus-5-6
 effort: high
 ---
 <!-- Generated from the maintainer's source by scripts/sync.sh; do not edit here. -->

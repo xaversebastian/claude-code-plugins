@@ -2,12 +2,15 @@
 # Generated from the maintainer's source by scripts/sync.sh; do not edit here, change the source and run --holen.
 """Tests fuer worktrees_aufraeumen.py. Aufruf: /usr/bin/python3 -m unittest scripts/kontext/worktrees_aufraeumen_test.py
 Wegwerf-Wurzel mit einem Repo und lokalem origin (bare); Worktrees unter .claude/worktrees."""
+import contextlib
+import io
 import os
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 KX = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, KX)
@@ -238,6 +241,49 @@ class T(unittest.TestCase):
         self.assertEqual(self.run_()["entfernt"], [p])
         self.assertFalse(os.path.exists(p))
 
+    def ignoriert(self, regel, **dateien):
+        """Sauberer, gepushter Worktree a mit .gitignore-Regel und ignorierten Dateien darin."""
+        p = self.wt("a")
+        for pfad, inhalt in dict(dateien, **{".gitignore": regel + "\n"}).items():
+            os.makedirs(os.path.dirname(os.path.join(p, pfad)) or p, exist_ok=True)
+            with open(os.path.join(p, pfad), "w") as f:
+                f.write(inhalt)
+        g(p, "add", ".gitignore")
+        g(p, "commit", "-q", "-m", "ignore")
+        g(p, "push", "-q", "origin", "claude/a")
+        self.altern(p, "a")
+        return p
+
+    def test_ignorierte_datei_wird_vor_dem_entfernen_gesichert(self):   # Bildbelege waren endgültig weg
+        p = self.ignoriert("*.jpg\n__pycache__\n*.csv", **{"belege/bild.jpg": "Beleg", "x/__pycache__/m.pyc": "1", "gleich.csv": "wie Haupt"})
+        with open(os.path.join(self.repo, "gleich.csv"), "w") as f:
+            f.write("wie Haupt")
+        self.assertEqual(self.run_()["entfernt"], [p])
+        self.assertEqual([os.path.basename(f) for f in self.gesichert("") if "-ignoriert" in f], ["bild.jpg"])
+        self.assertEqual(open(self.gesichert("bild.jpg")[0]).read(), "Beleg")
+
+    def test_eigene_zugangsdatei_haelt_den_worktree(self):
+        p = self.ignoriert(".env*", **{".env.local": "PROBE=1"})
+        self.assertEqual(self.run_()["bleibt"][p], "eigene .env-Datei")
+        self.assertTrue(os.path.exists(os.path.join(p, ".env.local")))
+        self.assertEqual([f for f in self.gesichert("") if "-ignoriert" in f], [])
+
+    def test_worktree_im_worktree_haelt_den_aeusseren(self):
+        p = self.ignoriert(".claude/worktrees/")
+        g(self.repo, "worktree", "add", "-q", "-b", "innen", os.path.join(p, ".claude", "worktrees", "innen"), "main")
+        self.altern(p, "a")
+        self.assertIn("Worktree darin", self.run_()["bleibt"][p])
+
+    def test_leere_prozessliste_heisst_nicht_lesbar(self):
+        with unittest.mock.patch.object(wa.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "")):
+            self.assertIsNone(wa.cwd_pfade())
+
+    def test_prozess_kommt_waehrend_des_laufs(self):
+        p = self.wt("a")
+        with unittest.mock.patch.object(wa, "cwd_pfade", side_effect=[["/"], ["/", p]]):
+            self.assertEqual(self.run_()["bleibt"][p], "von einem Prozess belegt")
+        self.assertTrue(os.path.exists(p))
+
     def test_fremder_worktree_wird_nie_entfernt_und_verliert_nur_ordner(self):
         p = os.path.join(self.d, "woanders")
         g(self.repo, "worktree", "add", "-q", "-b", "x", p, "main")
@@ -277,6 +323,10 @@ class T(unittest.TestCase):
     def zweige(self):
         out = subprocess.run(["git", "-C", self.repo, "branch", "--format=%(refname:short)"], capture_output=True, text=True).stdout
         return set(out.split())
+
+    def test_zweig_mit_ziffern_im_namen_geht_weg(self):   # 22.12.: 30 ruhende Zweige blieben liegen, weil die Ziffern zur Zeit zählten
+        self.zweig("claude/adoring-9f9fb6")
+        self.assertEqual(self.run_()["zweige_entfernt"], ["r: claude/adoring-9f9fb6"])
 
     def test_gemergte_zweige_ohne_worktree_gehen_weg(self):
         for n in ("fertig", "sicherung/x", "verwaist/y", "pin/z"):
@@ -428,6 +478,14 @@ class T(unittest.TestCase):
         open(os.path.join(self.d, "sicherung"), "w").write("eine Datei statt eines Ordners")
         self.assertEqual(self.run_()["zweige_entfernt"], [])
         self.assertIn("fertig", self.zweige())
+
+
+    def test_help_und_unbekannte_option_raeumen_nichts(self):   # beides lief scharf
+        with unittest.mock.patch.object(wa, "lauf", side_effect=AssertionError("Lauf gestartet")):
+            for args, code in ((["--help"], 0), (["--trocke"], 2), (["--alter-h"], 2)):
+                with self.assertRaises(SystemExit) as e, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    wa.main(args)
+                self.assertEqual(e.exception.code, code, args)
 
 
 if __name__ == "__main__":

@@ -451,7 +451,7 @@ class Belegt(unittest.TestCase):
         code, aus, _ = self.lauf("--abschluss", self.wt)
         self.assertEqual(self.erste(aus), "abschluss: direkt")
         self.assertIn("git -C %s fetch origin" % self.wt, aus)
-        self.assertIn("git -C %s rebase origin/main" % self.wt, aus)
+        self.assertIn("git -C %s merge --no-edit origin/main" % self.wt, aus)
         self.assertIn("git -C %s push origin HEAD:main" % self.wt, aus)
         rb = 'test "$(git -C %s ls-remote origin refs/heads/main | cut -f1)" = "$(git -C %s rev-parse HEAD)"' % (
             self.wt, self.wt)

@@ -20,7 +20,7 @@ Vorher: Aufgabe und berührten Code lesen, jede Stelle auflisten, die die Änder
 - Neue Logik mit Gewicht (Verzweigung, Schleife, Parser, Geld, Sicherheit, neues Skript) bekommt einen kleinen Test.
 - Bewusste Abkürzung: Kommentar `shortcut: <Grenze>, <wann nachbessern>`.
 - Nie kürzen: Prüfung an Vertrauensgrenzen, Fehlerbehandlung gegen Datenverlust, Sicherheit, Barrierefreiheit, Verlangtes.
-- Am Ende eine Zeile: was nicht geprüft wurde und welches Risiko bleibt.
+- Blieb etwas ungeprüft, am Ende eine Zeile „Nicht geprüft: …“ mit dem Risiko; sonst keine Schlusszeile.
 
 ## Prüfen: eine Änderung oder ein ganzes Repo
 

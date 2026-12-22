@@ -473,9 +473,11 @@ def abschluss(wt, ich="", env=None, jetzt=None):
         erg["status"] = "abschluss: direkt"
         erg["befehle"] = [
             g + "fetch origin",
-            g + "rebase %s" % q("origin/" + basis),
+            # Merge statt Rebase: der Push-Check prüft nach einem konfliktfreien Merge nur, was main dazubekam (Sekunden), nach
+            # einem Rebase alles neu; main bewegt sich in der Zeit weiter (07. bis 21.12.: 133 abgewiesene Pushes, 5 h).
+            g + "merge --no-edit %s" % q("origin/" + basis),
             "Tests und Checks im Worktree laufen lassen",
-            g + "push origin %s" % q("HEAD:" + basis) + "  # kein Fast-Forward: erneut fetch und rebase",
+            g + "push origin %s" % q("HEAD:" + basis) + "  # kein Fast-Forward: erneut fetch und merge, dann push",
             'test "$(%sls-remote origin %s | cut -f1)" = "$(%srev-parse HEAD)" && echo Readback ok  # Readback' % (
                 g, q("refs/heads/" + basis), g),
             "Rückweg: %srevert --no-edit <sha> (je Commit dieses Abschlusses, neuester zuerst), dann %spush "

@@ -33,11 +33,11 @@ def modell_vorgabe(d):
     except (OSError, IndexError):
         return ""
     m = re.search(r"(?m)^model: *(\S+)", kopf)
-    if not m or m.group(1) == wunsch:
+    if not m or wunsch in m.group(1):   # im Kopf steht die volle Kennung, der Aufruf nennt die Familie
         return ""
     return ("Agent-Aufruf mit model: %s, die Definition %s läuft auf %s. Das Modell steht im Kopf der Definition "
             "(%s); nimm den Unteragenten der Zeile und lass `model` weg: Plan und kritischer Teil worker-opus-high, "
-            "Gegenprüfung worker-opus, Bau general-purpose, mit Urteil worker-sonnet-xhigh, Textstapel worker-haiku, "
+            "Gegenprüfung worker-opus, Bau general-purpose, mit Urteil worker-sonnet-urteil, Textstapel worker-haiku, "
             "Suche Explore. Gestaltung bleibt in der Sitzung." % (wunsch, typ, m.group(1), ROUTING))
 
 
